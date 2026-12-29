@@ -113,7 +113,12 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                         if (ctor == CTOR_MESSAGES_GET_SPONSORED
                                 || ctor == CTOR_FEED_GET_SPONSORED
-                                || low.contains("getsponsoredmessages")) {
+                                || low.contains("getsponsoredmessages")
+                                // Nekogram 13.4.6 (R8 build): TL ctor constants inlined in
+                                // serialize/read methods, no constructor field survives.
+                                // Offline dex scan: oqc = messages.getSponsoredMessages#3d6ce850,
+                                // ejd = feed.getSponsoredMessages#87af16d4 (verify per update!).
+                                || cn.equals("oqc") || cn.equals("ejd")) {
                             XposedBridge.log("[" + TAG + "] blocked sponsored request: " + cn + " ctor=0x" + Integer.toHexString(ctor));
                             param.setResult(0);
                         }
