@@ -31,10 +31,31 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "NekoAdBlock";
     private static final String TARGET = "tw.nekomimi.nekogram";
-    // Temporary debug: log each distinct TL request class name seen in sendRequest.
+    // Temporary debug: log each distinct TL request (class + constructor id).
     private static final boolean DEBUG_REQ = true;
     private static final java.util.Set<String> SEEN_REQ =
             java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    // TL constructor ids (Telegram schema, api.tl):
+    //   messages.getSponsoredMessages#3d6ce850
+    //   feed.getSponsoredMessages#87af16d4
+    private static final int CTOR_MESSAGES_GET_SPONSORED = 0x3d6ce850;
+    private static final int CTOR_FEED_GET_SPONSORED = 0x87af16d4;
+
+    /** Reads the TL constructor id from a TLObject's {@code constructor} field (any visibility/superclass). */
+    private static int readConstructorId(Object req) {
+        Class<?> c = req.getClass();
+        while (c != null) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField("constructor");
+                f.setAccessible(true);
+                Object v = f.get(req);
+                return v instanceof Number ? ((Number) v).intValue() : 0;
+            } catch (Throwable t) {
+                c = c.getSuperclass();
+            }
+        }
+        return 0;
+    }
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -68,13 +89,15 @@ public class MainHook implements IXposedHookLoadPackage {
                         if (req == null) return;
                         String cn = req.getClass().getName();
                         String low = cn.toLowerCase();
-                        // DEBUG: log every TL request class passing through sendRequest.
-                        if (DEBUG_REQ && !SEEN_REQ.contains(cn)) {
-                            SEEN_REQ.add(cn);
-                            XposedBridge.log("[" + TAG + "] req: " + cn);
+                        int ctor = readConstructorId(req);
+                        if (DEBUG_REQ && ctor != 0 && !SEEN_REQ.contains(cn + ":" + ctor)) {
+                            SEEN_REQ.add(cn + ":" + ctor);
+                            XposedBridge.log("[" + TAG + "] req: " + cn + " ctor=0x" + Integer.toHexString(ctor));
                         }
-                        if (low.contains("getsponsoredmessages") || low.contains("sponsoredmessages")) {
-                            XposedBridge.log("[" + TAG + "] blocked sponsored request: " + cn);
+                        if (ctor == CTOR_MESSAGES_GET_SPONSORED
+                                || ctor == CTOR_FEED_GET_SPONSORED
+                                || low.contains("getsponsoredmessages")) {
+                            XposedBridge.log("[" + TAG + "] blocked sponsored request: " + cn + " ctor=0x" + Integer.toHexString(ctor));
                             param.setResult(0);
                         }
                     }
