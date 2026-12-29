@@ -31,6 +31,10 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "NekoAdBlock";
     private static final String TARGET = "tw.nekomimi.nekogram";
+    // Temporary debug: log each distinct TL request class name seen in sendRequest.
+    private static final boolean DEBUG_REQ = true;
+    private static final java.util.Set<String> SEEN_REQ =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -63,7 +67,13 @@ public class MainHook implements IXposedHookLoadPackage {
                         Object req = param.args.length > 0 ? param.args[0] : null;
                         if (req == null) return;
                         String cn = req.getClass().getName();
-                        if (cn.contains("getSponsoredMessages") || cn.contains("GetSponsoredMessages")) {
+                        String low = cn.toLowerCase();
+                        // DEBUG: log every TL request class passing through sendRequest.
+                        if (DEBUG_REQ && !SEEN_REQ.contains(cn)) {
+                            SEEN_REQ.add(cn);
+                            XposedBridge.log("[" + TAG + "] req: " + cn);
+                        }
+                        if (low.contains("getsponsoredmessages") || low.contains("sponsoredmessages")) {
                             XposedBridge.log("[" + TAG + "] blocked sponsored request: " + cn);
                             param.setResult(0);
                         }
