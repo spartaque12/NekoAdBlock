@@ -32,7 +32,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "NekoAdBlock";
     private static final String TARGET = "tw.nekomimi.nekogram";
     // Temporary debug: log each distinct TL request (class + constructor id).
-    private static final boolean DEBUG_REQ = true;
+    private static final boolean DEBUG_REQ = false;
     private static final java.util.Set<String> SEEN_REQ =
             java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     // TL constructor ids (Telegram schema, api.tl):
