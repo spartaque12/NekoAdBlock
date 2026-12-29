@@ -6,72 +6,103 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.util.Arrays;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 
 /**
- * NekoAdBlock — blocks Telegram sponsored messages in Nekogram.
+ * NekoAdBlock — blocks Telegram ads in Nekogram.
  *
- * <p>Strategy (obfuscation-proof, layered):
  * <ol>
- *   <li>TL layer: {@code ConnectionsManager.sendRequest(...)} — if the outgoing
- *       request's class name contains {@code getSponsoredMessages} (TL inner-class
- *       names survive R8 in Telegram builds), swallow it: return a fake request id
- *       without sending and invoke the request callback with an empty
- *       {@code messages.sponsoredMessagesEmpty} response when constructible.
- *       If the response can't be built, just drop the request (client retries
- *       later and re-blocks — sponsored cache stays empty).</li>
- *   <li>Fetch layer: any method named {@code getSponsoredMessages} on any class
- *       in the target process → return null (covers non-obfuscated forks).</li>
- *   <li>Render layer: {@code ChatActivity.addSponsoredMessages(boolean)} → no-op
- *       (covers non-obfuscated forks; harmless no-op elsewhere).</li>
+ *   <li>Network layer (the one that works on R8 builds): every
+ *       {@code ConnectionsManager.sendRequest} whose TL constructor id is an ad request
+ *       is dropped. The callback is never called, so the client keeps waiting for that
+ *       answer and shows nothing.</li>
+ *   <li>Named layers for non-obfuscated forks: {@code MessagesController.getSponsoredMessages}
+ *       returns null, {@code ChatActivity.addSponsoredMessages} does nothing.</li>
  * </ol>
  */
 public class MainHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "NekoAdBlock";
     private static final String TARGET = "tw.nekomimi.nekogram";
-    // Temporary debug: log each distinct TL request (class + constructor id).
-    private static final boolean DEBUG_REQ = false;
-    private static final java.util.Set<String> SEEN_REQ =
-            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
-    // TL constructor ids (Telegram schema, api.tl):
-    //   messages.getSponsoredMessages#3d6ce850
-    //   feed.getSponsoredMessages#87af16d4
-    private static final int CTOR_MESSAGES_GET_SPONSORED = 0x3d6ce850;
-    private static final int CTOR_FEED_GET_SPONSORED = 0x87af16d4;
+    // TL constructor ids (Telegram schema)
+    static final int GET_SPONSORED_MESSAGES = 0x3d6ce850; // messages.getSponsoredMessages: channels, bots, videos
+    static final int FEED_GET_SPONSORED = 0x87af16d4;     // feed.getSponsoredMessages: News feed
+    static final int GET_SPONSORED_PEERS = 0xb6c8c393;    // contacts.getSponsoredPeers: global search
+
+    static boolean isAdRequest(int ctor) {
+        return ctor == GET_SPONSORED_MESSAGES || ctor == FEED_GET_SPONSORED || ctor == GET_SPONSORED_PEERS;
+    }
 
     /**
-     * Finds the TL constructor id of a request object.
+     * Reads a request's TL constructor id without relying on any class or field name.
      *
-     * <p>TL classes carry their id in a {@code public static final int constructor}
-     * (instance field {@code constructor} in some builds). R8 renames both, so we
-     * scan declared int fields (static first, then instance, class then supers)
-     * for the known sponsored ids; fall back to any field literally named
-     * "constructor" (case-insensitive).
+     * <p>Every TL request starts serializing with {@code stream.writeInt32(constructor)}, and Nekogram's
+     * R8 rules keep NativeByteBuffer, which implements the stream interface. So: hand the request a fake
+     * stream, take the first int it writes, and stop it there. Not cached per class, because R8 can merge
+     * several TL classes into one.
      */
-    private static int readConstructorId(Object req) {
-        Class<?> c = req.getClass();
-        int fallback = 0;
-        while (c != null) {
-            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
-                if (f.getType() != int.class) continue;
-                try {
-                    f.setAccessible(true);
-                    int v = f.getInt(req);
-                    if (v == CTOR_MESSAGES_GET_SPONSORED || v == CTOR_FEED_GET_SPONSORED) {
-                        return v;
+    static final class CtorReader {
+        private final Class<?> buffer;
+        private final java.util.Map<Class<?>, Method> serializers = new java.util.concurrent.ConcurrentHashMap<>();
+
+        CtorReader(Class<?> nativeByteBuffer) {
+            buffer = nativeByteBuffer;
+        }
+
+        private static final class Stop extends RuntimeException {
+            final int value;
+
+            Stop(int value) {
+                super(null, null, false, false); // no stack trace: this runs for every request
+                this.value = value;
+            }
+        }
+
+        /** The {@code void serializeToStream(OutputSerializedData)} of a class, whatever it is called. */
+        private Method serializer(Class<?> type) {
+            Method cached = serializers.get(type);
+            if (cached != null) return cached;
+            for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+                for (Method m : c.getDeclaredMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (p.length == 1 && m.getReturnType() == void.class && !Modifier.isStatic(m.getModifiers())
+                            && p[0].isInterface() && p[0].isAssignableFrom(buffer) && writesInts(p[0])) {
+                        m.setAccessible(true);
+                        serializers.put(type, m);
+                        return m;
                     }
-                    if ((f.getName().equalsIgnoreCase("constructor") || f.getName().contains("construct"))
-                            && fallback == 0) {
-                        fallback = v;
-                    }
-                } catch (Throwable ignored) {
                 }
             }
-            c = c.getSuperclass();
+            return null;
         }
-        return fallback;
+
+        private static boolean writesInts(Class<?> stream) {
+            for (Method m : stream.getMethods()) {
+                Class<?>[] p = m.getParameterTypes();
+                if (m.getReturnType() == void.class && p.length == 1 && p[0] == int.class) return true;
+            }
+            return false;
+        }
+
+        /** The constructor id, or 0 if it could not be read. */
+        int read(Object request) {
+            Method m = serializer(request.getClass());
+            if (m == null) return 0;
+            Class<?> stream = m.getParameterTypes()[0];
+            Object fake = Proxy.newProxyInstance(stream.getClassLoader(), new Class<?>[]{stream}, (proxy, method, args) -> {
+                throw new Stop(args != null && args.length == 1 && args[0] instanceof Integer ? (Integer) args[0] : 0);
+            });
+            try {
+                m.invoke(request, fake);
+            } catch (InvocationTargetException e) {
+                if (e.getCause() instanceof Stop) return ((Stop) e.getCause()).value;
+            } catch (Throwable ignored) {
+            }
+            return 0;
+        }
     }
 
     @Override
@@ -86,15 +117,18 @@ public class MainHook implements IXposedHookLoadPackage {
         hookChatInserter(lpparam.classLoader);
     }
 
-    /** Layer 1: block at the network layer by TL request class name. */
+    /** Layer 1: drop ad requests by TL constructor id. */
     private void hookSendRequest(ClassLoader cl) {
         Class<?> cm;
+        CtorReader reader;
         try {
             cm = XposedHelpers.findClass("org.telegram.tgnet.ConnectionsManager", cl);
+            reader = new CtorReader(XposedHelpers.findClass("org.telegram.tgnet.NativeByteBuffer", cl));
         } catch (Throwable t) {
-            XposedBridge.log("[" + TAG + "] ConnectionsManager not found: " + t.getMessage());
+            XposedBridge.log("[" + TAG + "] tgnet classes not found: " + t.getMessage());
             return;
         }
+        java.util.concurrent.atomic.AtomicBoolean checked = new java.util.concurrent.atomic.AtomicBoolean();
         int hooked = 0;
         for (Method m : cm.getDeclaredMethods()) {
             if (!"sendRequest".equals(m.getName())) continue;
@@ -104,22 +138,13 @@ public class MainHook implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         Object req = param.args.length > 0 ? param.args[0] : null;
                         if (req == null) return;
-                        String cn = req.getClass().getName();
-                        String low = cn.toLowerCase();
-                        int ctor = readConstructorId(req);
-                        if (DEBUG_REQ && !SEEN_REQ.contains(cn + ":" + ctor)) {
-                            SEEN_REQ.add(cn + ":" + ctor);
-                            XposedBridge.log("[" + TAG + "] req: " + cn + " ctor=0x" + Integer.toHexString(ctor));
+                        int ctor = reader.read(req);
+                        if (checked.compareAndSet(false, true)) {
+                            // One line per start: tells at a glance whether an app update broke the module.
+                            XposedBridge.log("[" + TAG + "] request ids readable: " + (ctor != 0));
                         }
-                        if (ctor == CTOR_MESSAGES_GET_SPONSORED
-                                || ctor == CTOR_FEED_GET_SPONSORED
-                                || low.contains("getsponsoredmessages")
-                                // Nekogram 13.4.6 (R8 build): TL ctor constants inlined in
-                                // serialize/read methods, no constructor field survives.
-                                // Offline dex scan: oqc = messages.getSponsoredMessages#3d6ce850,
-                                // ejd = feed.getSponsoredMessages#87af16d4 (verify per update!).
-                                || cn.equals("oqc") || cn.equals("ejd")) {
-                            XposedBridge.log("[" + TAG + "] blocked sponsored request: " + cn + " ctor=0x" + Integer.toHexString(ctor));
+                        if (isAdRequest(ctor)) {
+                            XposedBridge.log("[" + TAG + "] blocked ad request 0x" + Integer.toHexString(ctor));
                             param.setResult(0);
                         }
                     }
@@ -170,7 +195,7 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    // Swallow: no sponsored insertion.
+                    param.setResult(null); // skip the original
                 }
             });
             XposedBridge.log("[" + TAG + "] addSponsoredMessages no-op'd");

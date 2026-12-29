@@ -1,10 +1,11 @@
 # NekoAdBlock
 
-Minimal LSPosed module blocking Telegram sponsored messages in Nekogram (tw.nekomimi.nekogram).
+Minimal LSPosed module blocking Telegram ads in Nekogram (tw.nekomimi.nekogram): sponsored messages in channels, bots and videos, News feed ads, and sponsored search results.
 
-Layered, obfuscation-resistant:
-1. TL layer: blocks `messages.getSponsoredMessages` at `ConnectionsManager.sendRequest` by request class name.
-2. Fetch layer: nulls `getSponsoredMessages*` accessors (non-obfuscated forks).
-3. Render layer: no-ops `ChatActivity.addSponsoredMessages` (non-obfuscated forks).
+How it works:
+1. Network layer: drops ad requests in `ConnectionsManager.sendRequest` by TL constructor id. The id is read from what the request writes when it serializes, so renamed classes don't matter and no class names need updating.
+2. Named layers for non-obfuscated forks: `MessagesController.getSponsoredMessages` and `ChatActivity.addSponsoredMessages`.
+
+After a Nekogram update, check the LSPosed log for `request ids readable: true`.
 
 Build: GitHub Actions (`.github/workflows/build.yml`) or locally `./gradlew assembleDebug`. Enable in LSPosed for Nekogram only, force-stop Nekogram.
