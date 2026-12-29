@@ -41,20 +41,37 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int CTOR_MESSAGES_GET_SPONSORED = 0x3d6ce850;
     private static final int CTOR_FEED_GET_SPONSORED = 0x87af16d4;
 
-    /** Reads the TL constructor id from a TLObject's {@code constructor} field (any visibility/superclass). */
+    /**
+     * Finds the TL constructor id of a request object.
+     *
+     * <p>TL classes carry their id in a {@code public static final int constructor}
+     * (instance field {@code constructor} in some builds). R8 renames both, so we
+     * scan declared int fields (static first, then instance, class then supers)
+     * for the known sponsored ids; fall back to any field literally named
+     * "constructor" (case-insensitive).
+     */
     private static int readConstructorId(Object req) {
         Class<?> c = req.getClass();
+        int fallback = 0;
         while (c != null) {
-            try {
-                java.lang.reflect.Field f = c.getDeclaredField("constructor");
-                f.setAccessible(true);
-                Object v = f.get(req);
-                return v instanceof Number ? ((Number) v).intValue() : 0;
-            } catch (Throwable t) {
-                c = c.getSuperclass();
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (f.getType() != int.class) continue;
+                try {
+                    f.setAccessible(true);
+                    int v = f.getInt(req);
+                    if (v == CTOR_MESSAGES_GET_SPONSORED || v == CTOR_FEED_GET_SPONSORED) {
+                        return v;
+                    }
+                    if ((f.getName().equalsIgnoreCase("constructor") || f.getName().contains("construct"))
+                            && fallback == 0) {
+                        fallback = v;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
+            c = c.getSuperclass();
         }
-        return 0;
+        return fallback;
     }
 
     @Override
@@ -90,7 +107,7 @@ public class MainHook implements IXposedHookLoadPackage {
                         String cn = req.getClass().getName();
                         String low = cn.toLowerCase();
                         int ctor = readConstructorId(req);
-                        if (DEBUG_REQ && ctor != 0 && !SEEN_REQ.contains(cn + ":" + ctor)) {
+                        if (DEBUG_REQ && !SEEN_REQ.contains(cn + ":" + ctor)) {
                             SEEN_REQ.add(cn + ":" + ctor);
                             XposedBridge.log("[" + TAG + "] req: " + cn + " ctor=0x" + Integer.toHexString(ctor));
                         }
